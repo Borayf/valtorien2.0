@@ -1,0 +1,1216 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "SoulComponent.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnSoulChanged, int32, NewSoulAmount);
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class KORULUK_API USoulComponent : public UActorComponent
+{
+    GENERATED_BODY()
+
+public:    
+    USoulComponent();
+
+    /** Current soul (read-only in BP) */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Soul")
+    int32 SoulAmount;
+
+    /** Soul changed event for UI binding */
+    UPROPERTY(BlueprintAssignable, Category="Soul")
+    FOnSoulChanged OnSoulChanged;
+
+    /** Add soul (can be called from enemy death etc.) */
+    UFUNCTION(BlueprintCallable, Category="Soul")
+    void AddSoul(int32 Amount);
+
+    /** Try to spend soul. Returns true if successful */
+    UFUNCTION(BlueprintCallable, Category="Soul")
+    bool SpendSoul(int32 Amount);
+
+    /** Set soul directly (useful for save/load) */
+    void SetSoul(int32 NewAmount);
+};
+#include "SoulComponent.h"
+
+USoulComponent::USoulComponent()
+{
+    PrimaryComponentTick.bCanEverTick = false;
+    SoulAmount = 0;
+}
+
+void USoulComponent::AddSoul(int32 Amount)
+{
+    if (Amount <= 0) return;
+    SoulAmount += Amount;
+    OnSoulChanged.Broadcast(SoulAmount);
+}
+
+bool USoulComponent::SpendSoul(int32 Amount)
+{
+    if (Amount <= 0) return true;
+    if (SoulAmount >= Amount)
+    {
+        SoulAmount -= Amount;
+        OnSoulChanged.Broadcast(SoulAmount);
+        return true;
+    }
+    return false;
+}
+
+void USoulComponent::SetSoul(int32 NewAmount)
+{
+    SoulAmount = NewAmount;
+    OnSoulChanged.Broadcast(SoulAmount);
+}
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "SoulComponent.h"
+#include "KnightCharacter.generated.h"
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnAbilityAdded, FName, AbilityName);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnHealthChanged, int32, NewHealth);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnPlayerDeath);
+
+UCLASS()
+class KORULUK_API AKnightCharacter : public ACharacter
+{
+    GENERATED_BODY()
+
+public:
+    AKnightCharacter();
+
+    virtual void Tick(float DeltaSeconds) override;
+    virtual void BeginPlay() override;
+    virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
+
+    /** --- Abilities (Metroidvania unlocks) --- */
+    UFUNCTION(BlueprintCallable, Category="Abilities")
+    bool HasAbility(FName AbilityName) const;
+
+    UFUNCTION(BlueprintCallable, Category="Abilities")
+    void AddAbility(FName AbilityName);
+
+    /** Event: ability obtained (UI / audio) */
+    UPROPERTY(BlueprintAssignable, Category="Abilities")
+    FOnAbilityAdded OnAbilityAdded;
+
+    /** --- Health & Damage --- */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Stats")
+    int32 MaxHealth;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Stats")
+    int32 CurrentHealth;
+
+    /** Modify health by delta (negative = damage). Calls death when <=0 */
+    UFUNCTION(BlueprintCallable, Category="Stats")
+    void ModifyHealth(int32 Delta);
+
+    /** Restore to full health (bench usage) */
+    UFUNCTION(BlueprintCallable, Category="Stats")
+    void RestoreFullHealth();
+
+    UPROPERTY(BlueprintAssignable, Category="Stats")
+    FOnHealthChanged OnHealthChanged;
+
+    UPROPERTY(BlueprintAssignable, Category="Stats")
+    FOnPlayerDeath OnPlayerDeath;
+
+    /** --- Soul component getter --- */
+    UFUNCTION(BlueprintCallable, Category="Soul")
+    USoulComponent* GetSoulComponent() const;
+
+    /** Utility: add soul (convenience wrapper) */
+    UFUNCTION(BlueprintCallable, Category="Soul")
+    void AddSoul(int32 Amount);
+
+    /** Save/Load hooks (simple stubs, can be extended) */
+    UFUNCTION(BlueprintCallable, Category="Save")
+    void SavePlayerState();
+
+    UFUNCTION(BlueprintCallable, Category="Save")
+    void LoadPlayerState();
+
+protected:
+    /** Internal ability storage */
+    UPROPERTY(VisibleAnywhere, Category="Abilities")
+    TSet<FName> Abilities;
+
+    /** Soul component (attached in constructor / BP) */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Components")
+    USoulComponent* SoulComp;
+
+    /** Invulnerability timer after taking damage */
+    UPROPERTY(EditAnywhere, Category="Combat")
+    float InvulnerableTimeAfterHit;
+
+    bool bIsInvulnerable;
+    FTimerHandle InvulTimerHandle;
+
+    void EndInvulnerability();
+
+    /** Example: simple attack hitbox (can be a UBoxComponent child in BP) */
+    UPROPERTY(EditDefaultsOnly, Category="Combat")
+    TSubclassOf<class UDamageType> DamageTypeClass;
+
+    /** Example function that enemies/objects can call to notify this character */
+    UFUNCTION(BlueprintCallable, Category="Debug")
+    void Debug_PrintAbilities() const;
+};
+#include "KnightCharacter.h"
+#include "GameFramework/PlayerController.h"
+#include "Kismet/GameplayStatics.h"
+#include "Engine/World.h"
+#include "TimerManager.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/SaveGame.h"
+#include "UObject/ConstructorHelpers.h"
+
+AKnightCharacter::AKnightCharacter()
+{
+    PrimaryActorTick.bCanEverTick = true;
+
+    // Default stats
+    MaxHealth = 5;
+    CurrentHealth = MaxHealth;
+
+    InvulnerableTimeAfterHit = 0.7f;
+    bIsInvulnerable = false;
+
+    // Create and attach soul component
+    SoulComp = CreateDefaultSubobject<USoulComponent>(TEXT("SoulComponent"));
+}
+
+void AKnightCharacter::BeginPlay()
+{
+    Super::BeginPlay();
+
+    // Ensure health event fired at start
+    OnHealthChanged.Broadcast(CurrentHealth);
+    if (SoulComp)
+    {
+        SoulComp->OnSoulChanged.Broadcast(SoulComp->SoulAmount);
+    }
+}
+
+void AKnightCharacter::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+    // optional: any per-frame logic
+}
+
+void AKnightCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
+{
+    Super::SetupPlayerInputComponent(PlayerInputComponent);
+
+    // Movement + combat bindings should already exist in your project (example):
+    // PlayerInputComponent->BindAxis("MoveRight", this, &AKnightCharacter::MoveRight);
+    // PlayerInputComponent->BindAction("Jump", IE_Pressed, this, &AKnightCharacter::Jump);
+    // ... etc.
+}
+
+/** --- Abilities --- */
+
+bool AKnightCharacter::HasAbility(FName AbilityName) const
+{
+    if (AbilityName.IsNone()) return false;
+    return Abilities.Contains(AbilityName);
+}
+
+void AKnightCharacter::AddAbility(FName AbilityName)
+{
+    if (AbilityName.IsNone()) return;
+    if (Abilities.Contains(AbilityName)) return;
+
+    Abilities.Add(AbilityName);
+    OnAbilityAdded.Broadcast(AbilityName);
+
+    // Optional: play SFX, spawn VFX, save progress, etc.
+}
+
+/** --- Health & damage --- */
+
+void AKnightCharacter::ModifyHealth(int32 Delta)
+{
+    if (Delta == 0) return;
+
+    // Damage prevention
+    if (Delta < 0 && bIsInvulnerable)
+    {
+        // ignore damage
+        return;
+    }
+
+    CurrentHealth = FMath::Clamp(CurrentHealth + Delta, 0, MaxHealth);
+    OnHealthChanged.Broadcast(CurrentHealth);
+
+    if (Delta < 0)
+    {
+        // set invulnerability
+        bIsInvulnerable = true;
+        GetWorldTimerManager().ClearTimer(InvulTimerHandle);
+        GetWorldTimerManager().SetTimer(InvulTimerHandle, this, &AKnightCharacter::EndInvulnerability, InvulnerableTimeAfterHit, false);
+
+        // Optional: play hit anim, camera shake, VFX
+    }
+
+    if (CurrentHealth <= 0)
+    {
+        // Player death handling (call event, disable input)
+        OnPlayerDeath.Broadcast();
+
+        APlayerController* PC = Cast<APlayerController>(GetController());
+        if (PC)
+        {
+            PC->DisableInput(PC);
+        }
+
+        // Simple death behavior: ragdoll or respawn stub
+        // For now, destroy actor after delay (or call respawn)
+        SetLifeSpan(3.0f);
+    }
+}
+
+void AKnightCharacter::RestoreFullHealth()
+{
+    CurrentHealth = MaxHealth;
+    OnHealthChanged.Broadcast(CurrentHealth);
+
+    // Optional: heal VFX / SFX
+    // Also refill any other resources if you want (e.g., restore soul? usually not)
+}
+
+void AKnightCharacter::EndInvulnerability()
+{
+    bIsInvulnerable = false;
+}
+
+/** --- Soul integration --- */
+
+USoulComponent* AKnightCharacter::GetSoulComponent() const
+{
+    return SoulComp;
+}
+
+void AKnightCharacter::AddSoul(int32 Amount)
+{
+    if (!SoulComp) return;
+    SoulComp->AddSoul(Amount);
+}
+
+/** --- Save/Load stubs --- */
+
+void AKnightCharacter::SavePlayerState()
+{
+    // Simple stub: use Unreal SaveGame system or a custom SaveGame class
+    // NOTE: This is a lightweight example; for production use create USaveGame subclass and store all required fields.
+
+    /*
+    UMySaveGame* Save = Cast<UMySaveGame>(UGameplayStatics::CreateSaveGameObject(UMySaveGame::StaticClass()));
+    Save->SavedHealth = CurrentHealth;
+    Save->SavedMaxHealth = MaxHealth;
+    Save->SoulAmount = SoulComp ? SoulComp->SoulAmount : 0;
+    Save->SavedAbilities = Abilities.Array();
+    UGameplayStatics::SaveGameToSlot(Save, TEXT("PlayerSlot"), 0);
+    */
+
+    UE_LOG(LogTemp, Log, TEXT("SavePlayerState() called - implement SaveGame subclass for persistent saves."));
+}
+
+void AKnightCharacter::LoadPlayerState()
+{
+    // Load stub
+    /*
+    if (UGameplayStatics::DoesSaveGameExist(TEXT("PlayerSlot"), 0))
+    {
+        UMySaveGame* Save = Cast<UMySaveGame>(UGameplayStatics::LoadGameFromSlot(TEXT("PlayerSlot"), 0));
+        if (Save)
+        {
+            CurrentHealth = Save->SavedHealth;
+            MaxHealth = Save->SavedMaxHealth;
+            if (SoulComp) SoulComp->SetSoul(Save->SoulAmount);
+            Abilities = TSet<FName>(Save->SavedAbilities);
+            OnHealthChanged.Broadcast(CurrentHealth);
+        }
+    }
+    */
+    UE_LOG(LogTemp, Log, TEXT("LoadPlayerState() called - implement SaveGame subclass for persistent loads."));
+}
+
+/** --- Debug --- */
+
+void AKnightCharacter::Debug_PrintAbilities() const
+{
+    FString Out = TEXT("Abilities: ");
+    for (const FName& N : Abilities)
+    {
+        Out += N.ToString() + TEXT(", ");
+    }
+    UE_LOG(LogTemp, Log, TEXT("%s"), *Out);
+}
+# Koruluk Karanlığı – Unreal Engine 5 Prototip (Hollow Knight tarzı Metroidvania)
+
+Aşağıda **Unreal Engine 5** için tamamen C++ tabanlı bir Hollow Knight tarzı aksiyon-metroidvania prototipi bulunuyor. Blueprint tarafında gerekli event’ler de açıklanmıştır. Kod, karakter hareketi, zıplama, dash, saldırı, düşman AI, hasar sistemi ve temel world interaction içerir.
+
+---
+
+## 📌 **Proje Yapısı**
+```
+Source/
+ └── Koruluk/
+      ├── Player/
+      │     ├── KnightCharacter.h
+      │     ├── KnightCharacter.cpp
+      │     ├── KnightAnimInstance.h
+      │     └── KnightAnimInstance.cpp
+      ├── Enemies/
+      │     ├── ForestBeetle.h
+      │     ├── ForestBeetle.cpp
+      │     ├── EnemyHealth.h
+      │     └── EnemyHealth.cpp
+      ├── Combat/
+      │     ├── Hitbox.h
+      │     └── Hitbox.cpp
+      └── World/
+            ├── Pickup.h
+            └── Pickup.cpp
+```
+
+---
+
+# 🎮 **1. PLAYER KARAKTERİ (Knight)**
+
+## KnightCharacter.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "KnightCharacter.generated.h"
+
+class UAnimMontage;
+class UBoxComponent;
+
+UCLASS()
+class KORULUK_API AKnightCharacter : public ACharacter
+{
+    GENERATED_BODY()
+
+public:
+    AKnightCharacter();
+
+protected:
+    virtual void BeginPlay() override;
+    virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
+
+    // --- Movement
+    void MoveRight(float Value);
+    void LookUp(float Value);
+    void JumpAction();
+    void Dash();
+
+    // --- Combat
+    void Attack();
+
+    UPROPERTY(EditAnywhere, Category="Combat")
+    UAnimMontage* AttackMontage;
+
+    UPROPERTY(EditAnywhere, Category="Combat")
+    UBoxComponent* AttackHitbox;
+
+    UFUNCTION()
+    void OnAttackOverlap(UPrimitiveComponent* Overlapped, AActor* OtherActor,
+                         UPrimitiveComponent* OtherComp, int32 OtherBodyIndex,
+                         bool bFromSweep, const FHitResult& SweepResult);
+
+    // Dash
+    bool bCanDash = true;
+    float DashCooldown = 0.7f;
+    float DashDistance = 1200.f;
+
+    void ResetDash();
+
+public:
+    virtual void Tick(float DeltaTime) override;
+};
+```
+
+---
+
+## KnightCharacter.cpp
+```cpp
+#include "KnightCharacter.h"
+#include "Components/BoxComponent.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Kismet/GameplayStatics.h"
+#include "EnemyHealth.h"
+
+AKnightCharacter::AKnightCharacter()
+{
+    PrimaryActorTick.bCanEverTick = true;
+
+    AttackHitbox = CreateDefaultSubobject<UBoxComponent>(TEXT("AttackHitbox"));
+    AttackHitbox->SetupAttachment(GetMesh(), TEXT("Hand_R"));
+    AttackHitbox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+}
+
+void AKnightCharacter::BeginPlay()
+{
+    Super::BeginPlay();
+    AttackHitbox->OnComponentBeginOverlap.AddDynamic(this, &AKnightCharacter::OnAttackOverlap);
+}
+
+void AKnightCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
+{
+    Super::SetupPlayerInputComponent(PlayerInputComponent);
+
+    PlayerInputComponent->BindAxis("MoveRight", this, &AKnightCharacter::MoveRight);
+    PlayerInputComponent->BindAction("Jump", IE_Pressed, this, &AKnightCharacter::JumpAction);
+    PlayerInputComponent->BindAction("Dash", IE_Pressed, this, &AKnightCharacter::Dash);
+    PlayerInputComponent->BindAction("Attack", IE_Pressed, this, &AKnightCharacter::Attack);
+}
+
+void AKnightCharacter::MoveRight(float Value)
+{
+    AddMovementInput(FVector::RightVector, Value);
+}
+
+void AKnightCharacter::JumpAction()
+{
+    Jump();
+}
+
+void AKnightCharacter::Attack()
+{
+    if (AttackMontage)
+        PlayAnimMontage(AttackMontage);
+
+    AttackHitbox->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+}
+
+void AKnightCharacter::OnAttackOverlap(UPrimitiveComponent* Overlapped, AActor* OtherActor,
+                                       UPrimitiveComponent* OtherComp, int32 BodyIndex,
+                                       bool bFromSweep, const FHitResult& Hit)
+{
+    if (AEnemyHealth* Enemy = Cast<AEnemyHealth>(OtherActor))
+    {
+        Enemy->TakeDamage(1);
+    }
+}
+
+void AKnightCharacter::Dash()
+{
+    if (!bCanDash) return;
+    bCanDash = false;
+
+    FVector DashVector = GetActorForwardVector() * DashDistance;
+    LaunchCharacter(DashVector, true, true);
+
+    GetWorldTimerManager().SetTimerForNextTick(this, &AKnightCharacter::ResetDash);
+    GetWorldTimerManager().SetTimer(
+        FTimerHandle(), this, &AKnightCharacter::ResetDash, DashCooldown, false);
+}
+
+void AKnightCharacter::ResetDash()
+{
+    bCanDash = true;
+}
+
+void AKnightCharacter::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+}
+```
+
+---
+
+# 💥 **2. HITBOX (GENEL HASAR BÖLGESİ)**
+
+## Hitbox.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "Components/BoxComponent.h"
+#include "Hitbox.generated.h"
+
+UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
+class KORULUK_API UHitbox : public UBoxComponent
+{
+    GENERATED_BODY()
+public:
+    UHitbox();
+};
+```
+
+## Hitbox.cpp
+```cpp
+#include "Hitbox.h"
+
+UHitbox::UHitbox()
+{
+    SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+    SetCollisionResponseToAllChannels(ECR_Overlap);
+}
+```
+
+---
+
+# 🐞 **3. ENEMY — Orman Böceği (Basit IA)**
+
+## ForestBeetle.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "ForestBeetle.generated.h"
+
+UCLASS()
+class KORULUK_API AForestBeetle : public ACharacter
+{
+    GENERATED_BODY()
+
+public:
+    AForestBeetle();
+
+protected:
+    virtual void BeginPlay() override;
+    virtual void Tick(float DeltaTime) override;
+
+    AActor* Player;
+
+    UPROPERTY(EditAnywhere)
+    float MoveSpeed = 250.f;
+};
+```
+
+## ForestBeetle.cpp
+```cpp
+#include "ForestBeetle.h"
+#include "Kismet/GameplayStatics.h"
+
+AForestBeetle::AForestBeetle()
+{
+    PrimaryActorTick.bCanEverTick = true;
+}
+
+void AForestBeetle::BeginPlay()
+{
+    Super::BeginPlay();
+    Player = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
+}
+
+void AForestBeetle::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+
+    if (!Player) return;
+
+    FVector Dir = (Player->GetActorLocation() - GetActorLocation()).GetSafeNormal();
+    AddMovementInput(Dir, MoveSpeed * DeltaTime);
+}
+```
+
+---
+
+# ❤️ **4. EnemyHealth Sistemi**
+
+## EnemyHealth.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "EnemyHealth.generated.h"
+
+UCLASS()
+class KORULUK_API AEnemyHealth : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    AEnemyHealth();
+
+    UPROPERTY(EditAnywhere)
+    int32 MaxHealth = 3;
+
+    int32 CurrentHealth;
+
+    void TakeDamage(int Amount);
+};
+```
+
+## EnemyHealth.cpp
+```cpp
+#include "EnemyHealth.h"
+
+AEnemyHealth::AEnemyHealth()
+{
+    PrimaryActorTick.bCanEverTick = false;
+    CurrentHealth = MaxHealth;
+}
+
+void AEnemyHealth::TakeDamage(int Amount)
+{
+    CurrentHealth -= Amount;
+    if (CurrentHealth <= 0)
+        Destroy();
+}
+```
+
+---
+
+# 🔮 **5. BASİT Pickup Sistemi**
+
+## Pickup.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "Pickup.generated.h"
+
+UCLASS()
+class KORULUK_API APickup : public AActor
+{
+    GENERATED_BODY()
+public:
+    APickup();
+
+protected:
+    UFUNCTION()
+    void OnOverlap(AActor* OverlappedActor, AActor* OtherActor);
+};
+```
+
+## Pickup.cpp
+```cpp
+#include "Pickup.h"
+#include "Kismet/GameplayStatics.h"
+#include "KnightCharacter.h"
+
+APickup::APickup()
+{
+    OnActorBeginOverlap.AddDynamic(this, &APickup::OnOverlap);
+}
+
+void APickup::OnOverlap(AActor* Overlapped, AActor* Other)
+{
+    if (Cast<AKnightCharacter>(Other))
+    {
+        Destroy();
+    }
+}
+```
+
+---
+
+# 🎬 **6. ANİMASYON — KnightAnimInstance (Attack Event Notify ile)**
+
+## KnightAnimInstance.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "Animation/AnimInstance.h"
+#include "KnightAnimInstance.generated.h"
+
+UCLASS()
+class KORULUK_API UKnightAnimInstance : public UAnimInstance
+{
+    GENERATED_BODY()
+public:
+    UFUNCTION(BlueprintCallable)
+    void EnableHitbox();
+
+    UFUNCTION(BlueprintCallable)
+    void DisableHitbox();
+};
+```
+
+## KnightAnimInstance.cpp
+```cpp
+#include "KnightAnimInstance.h"
+#include "KnightCharacter.h"
+#include "Components/BoxComponent.h"
+
+void UKnightAnimInstance::EnableHitbox()
+{
+    if (AKnightCharacter* K = Cast<AKnightCharacter>(TryGetPawnOwner()))
+        K->FindComponentByClass<UBoxComponent>()->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+}
+
+void UKnightAnimInstance::DisableHitbox()
+{
+    if (AKnightCharacter* K = Cast<AKnightCharacter>(TryGetPawnOwner()))
+        K->FindComponentByClass<UBoxComponent>()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+}
+```
+
+### Blueprint içinde:
+- Attack animasyonunun ortasına bir **AnimNotify** ekle → `EnableHitbox()`
+- Animasyon sonunda → `DisableHitbox()`
+
+---
+
+# 🌲 **7. LEVEL Tasarım Notları**
+- 2.5D Side-scroller Camera (Unreal Template → 2D Side Scroller)
+- Parallax arka plan
+- Koyu orman sis volumetric fog
+- Zıplamalı platformlar
+- Böcek düşman devriyeleri
+- Bench / save point sistemi (çok kolay eklenir)
+
+---
+
+# ✔️ Hazır!
+İstersen: 
+- **Boss fight sistemi**, 
+- **Soul/Essence toplama**, 
+- **Harita (Map) / Metroidvania progression**, 
+- **Poise / stagger sistemi**, 
+- **Cinematic giriş**, 
+- **Menü ve UI**
+
+hepsini ekleyebilirim.
+
+Ne ekleyelim Çeto?
+
+---
+
+# ➕ EKLENTİLER: Boss Sistemi, Metroidvania Kilitleri (Ability Gates), Soul (Essence) Sistemi ve Bench (Save) Noktası
+Aşağıda Unreal C++ prototipine eklenmiş, kullanılmaya hazır örnek bileşenler bulunuyor. Bu kodlar mevcut proje yapısına kolay entegre edilebilir.
+
+## 1) Boss sistemi — Phase-based Boss Actor
+
+### BossActor.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "BossActor.generated.h"
+
+UENUM(BlueprintType)
+enum class EBossPhase : uint8
+{
+    Phase1 UMETA(DisplayName = "Phase1"),
+    Phase2 UMETA(DisplayName = "Phase2"),
+    Phase3 UMETA(DisplayName = "Phase3"),
+    Dead   UMETA(DisplayName = "Dead")
+};
+
+UCLASS()
+class KORULUK_API ABossActor : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    ABossActor();
+    virtual void Tick(float DeltaTime) override;
+
+protected:
+    virtual void BeginPlay() override;
+
+    UPROPERTY(EditAnywhere, Category="Boss")
+    int32 MaxHealth = 30;
+
+    int32 CurrentHealth;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Boss")
+    EBossPhase CurrentPhase = EBossPhase::Phase1;
+
+    void EvaluatePhase();
+
+    // Timers for attack patterns
+    float AttackTimer = 0.f;
+    float AttackInterval = 2.2f;
+
+    void DoAttackPattern();
+
+    void EnterPhase(EBossPhase NewPhase);
+
+public:
+    UFUNCTION()
+    void TakeDamage(int32 Amount);
+};
+```
+
+### BossActor.cpp
+```cpp
+#include "BossActor.h"
+#include "Kismet/GameplayStatics.h"
+
+ABossActor::ABossActor()
+{
+    PrimaryActorTick.bCanEverTick = true;
+    CurrentHealth = MaxHealth;
+}
+
+void ABossActor::BeginPlay()
+{
+    Super::BeginPlay();
+}
+
+void ABossActor::Tick(float DeltaTime)
+{
+    Super::Tick(DeltaTime);
+
+    if (CurrentPhase == EBossPhase::Dead) return;
+
+    AttackTimer += DeltaTime;
+    if (AttackTimer >= AttackInterval)
+    {
+        DoAttackPattern();
+        AttackTimer = 0.f;
+    }
+
+    EvaluatePhase();
+}
+
+void ABossActor::DoAttackPattern()
+{
+    switch (CurrentPhase)
+    {
+    case EBossPhase::Phase1:
+        // Basit dalga + telegraph
+        UE_LOG(LogTemp, Log, TEXT("Boss: Phase1 basic attack"));
+        // spawn projectile, play anim, vb.
+        break;
+    case EBossPhase::Phase2:
+        UE_LOG(LogTemp, Log, TEXT("Boss: Phase2 more aggressive"));
+        // bark-like sweep + area spikes
+        break;
+    case EBossPhase::Phase3:
+        UE_LOG(LogTemp, Log, TEXT("Boss: Phase3 frenzy"));
+        // hızlı kombolar, arena değişiklikleri
+        break;
+    default:
+        break;
+    }
+}
+
+void ABossActor::TakeDamage(int32 Amount)
+{
+    CurrentHealth -= Amount;
+    if (CurrentHealth <= 0)
+    {
+        CurrentHealth = 0;
+        EnterPhase(EBossPhase::Dead);
+        // play death VFX, drop rewards
+        Destroy();
+    }
+}
+
+void ABossActor::EvaluatePhase()
+{
+    float pct = (float)CurrentHealth / (float)MaxHealth;
+    if (pct <= 0.f)
+        EnterPhase(EBossPhase::Dead);
+    else if (pct <= 0.3f && CurrentPhase != EBossPhase::Phase3)
+        EnterPhase(EBossPhase::Phase3);
+    else if (pct <= 0.6f && CurrentPhase == EBossPhase::Phase1)
+        EnterPhase(EBossPhase::Phase2);
+}
+
+void ABossActor::EnterPhase(EBossPhase NewPhase)
+{
+    CurrentPhase = NewPhase;
+    switch (NewPhase)
+    {
+    case EBossPhase::Phase2:
+        AttackInterval = 1.6f; // faster
+        // play phase transition animation, VFX
+        break;
+    case EBossPhase::Phase3:
+        AttackInterval = 1.0f; // frenzy
+        // change music, shake arena
+        break;
+    case EBossPhase::Dead:
+        // handle death
+        break;
+    default:
+        break;
+    }
+}
+```
+
+> Not: Boss'un saldırı paternleri genellikle `SpawnActor` ile projtil veya `PlayAnimMontage` + collision box'larla yapılır. Ayrıca damage feedback için `Niagara` particle çağır.
+
+---
+
+## 2) Ability Gate — Metroidvania kapıları (kilitler)
+**Amaç:** Oyuncu belirli yeteneğe (ör: "WallClimb" veya "DoubleJump") sahip olmadıkça kapı açılmaz.
+
+### AbilityGate.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "AbilityGate.generated.h"
+
+UCLASS()
+class KORULUK_API AAbilityGate : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    AAbilityGate();
+
+    UPROPERTY(EditAnywhere, Category="Gate")
+    FName RequiredAbility; // "WallClimb", "Dash", "Dive", vb.
+
+protected:
+    virtual void BeginPlay() override;
+
+    UFUNCTION()
+    void OnOverlap(AActor* Overlapped, AActor* Other);
+};
+```
+
+### AbilityGate.cpp
+```cpp
+#include "AbilityGate.h"
+#include "KnightCharacter.h"
+
+AAbilityGate::AAbilityGate()
+{
+    OnActorBeginOverlap.AddDynamic(this, &AAbilityGate::OnOverlap);
+}
+
+void AAbilityGate::BeginPlay()
+{
+    Super::BeginPlay();
+}
+
+void AAbilityGate::OnOverlap(AActor* Overlapped, AActor* Other)
+{
+    if (AKnightCharacter* K = Cast<AKnightCharacter>(Other))
+    {
+        if (K->HasAbility(RequiredAbility))
+        {
+            // Açılma animasyonu veya destroy
+            Destroy();
+        }
+        else
+        {
+            // İpucu ver: gereken yeteneği göster
+            UE_LOG(LogTemp, Log, TEXT("Gate: need %s"), *RequiredAbility.ToString());
+        }
+    }
+}
+```
+
+> `AKnightCharacter` içine `HasAbility(FName)` fonksiyonu ekleyerek oyuncunun unlocked yeteneklerini kontrol et.
+
+---
+
+## 3) Soul / Essence sistemi (Toplama + Harcama)
+Oyuncunun düşman öldürdüğünde veya pickup aldığında topladığı para birimi. Benchlerde veya özel NPC'lerde harcanır.
+
+### SoulComponent.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "SoulComponent.generated.h"
+
+UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
+class KORULUK_API USoulComponent : public UActorComponent
+{
+    GENERATED_BODY()
+
+public:    
+    USoulComponent();
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly)
+    int32 SoulAmount = 0;
+
+    UFUNCTION(BlueprintCallable)
+    void AddSoul(int32 Amount);
+
+    UFUNCTION(BlueprintCallable)
+    bool SpendSoul(int32 Amount);
+};
+```
+
+### SoulComponent.cpp
+```cpp
+#include "SoulComponent.h"
+
+USoulComponent::USoulComponent()
+{
+    PrimaryComponentTick.bCanEverTick = false;
+}
+
+void USoulComponent::AddSoul(int32 Amount)
+{
+    SoulAmount += Amount;
+}
+
+bool USoulComponent::SpendSoul(int32 Amount)
+{
+    if (SoulAmount >= Amount)
+    {
+        SoulAmount -= Amount;
+        return true;
+    }
+    return false;
+}
+```
+
+> Bu component'i `AKnightCharacter`'a ekle. Düşman öldüğünde `AddSoul(x)` çağır.
+
+---
+
+## 4) Bench (Save / Rest point)
+Bench, oyuncunun canını doldurup soul harcama veya skill upgrade yapabileceği noktadır. Dinlenme düşman respawn'ı tetikler.
+
+### BenchActor.h
+```cpp
+#pragma once
+#include "CoreMinimal.h"
+#include "GameFramework/Actor.h"
+#include "BenchActor.generated.h"
+
+UCLASS()
+class KORULUK_API ABenchActor : public AActor
+{
+    GENERATED_BODY()
+
+public:
+    ABenchActor();
+
+protected:
+    virtual void BeginPlay() override;
+
+    UFUNCTION()
+    void OnOverlap(AActor* OverlappedActor, AActor* OtherActor);
+};
+```
+
+### BenchActor.cpp
+```cpp
+#include "BenchActor.h"
+#include "KnightCharacter.h"
+
+ABenchActor::ABenchActor()
+{
+    OnActorBeginOverlap.AddDynamic(this, &ABenchActor::OnOverlap);
+}
+
+void ABenchActor::BeginPlay()
+{
+    Super::BeginPlay();
+}
+
+void ABenchActor::OnOverlap(AActor* OverlappedActor, AActor* OtherActor)
+{
+    if (AKnightCharacter* K = Cast<AKnightCharacter>(OtherActor))
+    {
+        // Heal player, save position, refill resources
+        K->RestoreFullHealth();
+        // optionally open a UI to spend souls
+    }
+}
+```
+
+---
+
+# 🛠️ Entegrasyon Notları (Kısa)
+- `AKnightCharacter` içerisine `HasAbility(FName)`, `AddAbility(FName)`, `RestoreFullHealth()` ve `USoulComponent* SoulComp` gibi fonksiyon/ürün alanları ekleyin.
+- Boss saldırı paternleri için `SpawnActor` ile projtil, `BoxComponent` ile telegraph ve Niagara VFX kullanın.
+- AbilityGate'ler `StaticMesh` veya `Paper2D` collision ile yapılabilir. Oyuncu yeteneğe sahip değilse kapı bloklanır.
+- Bench tetiklendiğinde dünyadaki düşmanları respawn etmek için Level Blueprint veya GameMode içinde bir `RespawnEnemies()` fonksiyonu yazın.
+
+---
+
+Hazır Çeto — bütün bu parçaları canvas'a ekledim. İstersen birini seçip (mesela Boss'un Phase 2 pattern'ini frame-by-frame detaylandıralım) ya da bunları Blueprint ile göstermemi isteyebilirsin. Ne istersin? 😄
+// PlayerController.cs (Unity, 2D)
+using UnityEngine;
+
+[RequireComponent(typeof(Rigidbody2D), typeof(Animator))]
+public class PlayerController : MonoBehaviour
+{
+    public float moveSpeed = 5f;
+    public float jumpForce = 10f;
+    public float dashSpeed = 12f;
+    public float dashDuration = 0.18f;
+    public float dashCooldown = 1.0f;
+
+    Rigidbody2D rb;
+    Animator anim;
+    Vector2 move;
+    bool isGrounded = false;
+    bool isDashing = false;
+    float dashTimer = 0f;
+    float dashCooldownTimer = 0f;
+
+    void Start()
+    {
+        rb = GetComponent<Rigidbody2D>();
+        anim = GetComponent<Animator>();
+    }
+
+    void Update()
+    {
+        if (!isDashing)
+        {
+            float h = Input.GetAxisRaw("Horizontal");
+            move = new Vector2(h * moveSpeed, rb.velocity.y);
+            if (Input.GetButtonDown("Jump") && isGrounded)
+            {
+                rb.velocity = new Vector2(rb.velocity.x, jumpForce);
+                isGrounded = false;
+            }
+            if (Input.GetKeyDown(KeyCode.LeftShift) && dashCooldownTimer <= 0f)
+            {
+                StartDash(h);
+            }
+            if (Input.GetKeyDown(KeyCode.Z))
+            {
+                LightAttack();
+            }
+        }
+        else
+        {
+            dashTimer -= Time.deltaTime;
+            if (dashTimer <= 0f) EndDash();
+        }
+
+        if (dashCooldownTimer > 0) dashCooldownTimer -= Time.deltaTime;
+        anim.SetFloat("Speed", Mathf.Abs(rb.velocity.x));
+        anim.SetBool("Grounded", isGrounded);
+    }
+
+    void FixedUpdate()
+    {
+        if (!isDashing)
+            rb.velocity = new Vector2(move.x, rb.velocity.y);
+    }
+
+    void StartDash(float direction)
+    {
+        if (direction == 0) direction = transform.localScale.x > 0 ? 1 : -1;
+        isDashing = true;
+        dashTimer = dashDuration;
+        dashCooldownTimer = dashCooldown;
+        rb.velocity = new Vector2(direction * dashSpeed, 0f);
+        anim.SetTrigger("Dash");
+    }
+
+    void EndDash()
+    {
+        isDashing = false;
+    }
+
+    void LightAttack()
+    {
+        anim.SetTrigger("LightAttack");
+        // Collision detection handled via Animation Event or separate hitbox object
+    }
+
+    void OnCollisionEnter2D(Collision2D col)
+    {
+        if (col.collider.CompareTag("Ground"))
+            isGrounded = true;
+    }
+}
